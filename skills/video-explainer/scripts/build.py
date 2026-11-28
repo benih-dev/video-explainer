@@ -34,23 +34,6 @@ def number_parts(v):
     return v[:m.start()], float(num.replace(",", "")), v[m.end():], len(num.split(".")[1]) if "." in num else 0
 
 
-def synth_sfx(kind, sr=SR):
-    """Subtle synthesized UI tap and transition swell (zero external audio dependencies)."""
-    rng = np.random.default_rng(7 if kind == "tap" else 11)
-    if kind == "tap":
-        n = int(0.045 * sr)
-        x = rng.standard_normal(n) * np.exp(-np.linspace(0, 9, n))
-        x = np.convolve(x, np.ones(18) / 18, "same")
-        amp = 0.045
-    else:
-        n = int(0.30 * sr)
-        x = rng.standard_normal(n)
-        x = np.convolve(x, np.ones(60) / 60, "same") * np.sin(np.linspace(0, np.pi, n)) ** 2
-        amp = 0.032
-    x /= np.max(np.abs(x)) + 1e-9
-    return np.stack([x, x], 1) * amp
-
-
 # ---------- captions ----------
 
 def clean_word(w):
@@ -330,7 +313,8 @@ def _ensure_three_script_src(A):
     return THREE_CDN
 
 
-def render_primitive(sc, i, t0, d, W, H, safe_w, safe_h, A, hf, final_rows, prev_card, js, sfx, visual_mode="motion"):
+def render_primitive(sc, i, t0, d, W, H, safe_w, safe_h, A, hf, final_rows, prev_card, js, sfx,
+                     visual_mode="motion", *, project_root):
     v, sid = sc["visual"], sc["id"]
     vt = v["type"]
 
@@ -513,8 +497,7 @@ def render_primitive(sc, i, t0, d, W, H, safe_w, safe_h, A, hf, final_rows, prev
         return f'<div class="stage"><div id="{sid}rc" class="receipt" style="width:{rw:.0f}px;height:{rh:.0f}px"><img src="assets/clips/{name}" alt="">{marks}</div></div>'
 
     if vt == "image":
-        proj_root = os.path.dirname(hf)
-        rel_src = _stage_media_file(v["abs"], sid, proj_root, A)
+        rel_src = _stage_media_file(v["abs"], sid, project_root, A)
         iw, ih, _ = probe(v["abs"])
         iw, ih = iw or 1600, ih or 900
         has_meta = bool(v["caption"] or v["credit"])
@@ -533,7 +516,6 @@ def render_primitive(sc, i, t0, d, W, H, safe_w, safe_h, A, hf, final_rows, prev
         )
 
     if vt == "clip":
-        proj_root = os.path.dirname(hf)
         vw, vh, vdur = probe(v["abs"])
         vw, vh = vw or 1280, vh or 720
         needs_prep = (not v["abs"].lower().endswith(".mp4")) or (vdur > 0 and vdur + 0.05 < d)
@@ -543,7 +525,7 @@ def render_primitive(sc, i, t0, d, W, H, safe_w, safe_h, A, hf, final_rows, prev
             prep_clip(v["abs"], d, os.path.join(A, "clips", cname), loop_short=(vdur > 0 and vdur + 0.05 < d))
             rel_src = f"assets/clips/{cname}"
         else:
-            rel_src = _stage_media_file(v["abs"], sid, proj_root, A)
+            rel_src = _stage_media_file(v["abs"], sid, project_root, A)
         has_meta = bool(v["caption"] or v["credit"])
         avail_w = min(safe_w, int(W * 0.82))
         avail_h = max(200, safe_h - (108 if has_meta else 10))
@@ -561,10 +543,9 @@ def render_primitive(sc, i, t0, d, W, H, safe_w, safe_h, A, hf, final_rows, prev
         )
 
     if vt == "quote":
-        proj_root = os.path.dirname(hf)
         av_html = ""
         if v.get("avatar_abs"):
-            av_src = _stage_media_file(v["avatar_abs"], sid + "av", proj_root, A)
+            av_src = _stage_media_file(v["avatar_abs"], sid + "av", project_root, A)
             av_html = f'<img class="quote-avatar" src="{esc(av_src)}" alt="">'
         src_html = f'<div class="quote-source">{esc(v["source"])}</div>' if v["source"] else ""
         long_cls = " quote-text-long" if len(v["text"]) > 150 else ""
@@ -586,7 +567,45 @@ def render_primitive(sc, i, t0, d, W, H, safe_w, safe_h, A, hf, final_rows, prev
 
 # ---------- project builder ----------
 
-def build(project, style_arg=None):
+def build_audio(paths, script, style, scenes, words, dur, has_voice, sfx, mix):
+    music = setting(script, "music")
+    if music and music.lower() != "none":
+        m_low = music.strip().lower()
+        if m_low == "auto" or m_low.startswith("synth"):
+            music = music.strip()
+        else:
+            music = music if os.path.isabs(music) else os.path.join(paths["root"], music)
+            if not os.path.isfile(music):
+                die(f"music file not found: {music}")
+    else:
+        music = None
+    default_lvl = "-19" if has_voice else "-14"
+    level = float(re.findall(r"-?[\d.]+", setting(script, "music level", default_lvl))[0])
+    lifts = [tuple(float(x) for x in r.split("-")) for r in re.findall(r"\d+(?:\.\d+)?-\d+(?:\.\d+)?", setting(script, "music lift", ""))]
+    use_sfx = (setting(script, "sound effects") or style.get("sound_effects", "subtle")).lower() in ("subtle", "on", "studio", "auto")
+
+    explicit_cues = []
+    for c in script.get("sounds", []):
+        t_cue = resolve_cue_time(c["anchor"], scenes, words, dur)
+        explicit_cues.append({
+            "kind": c["kind"],
+            "t": t_cue,
+            "intensity": c["intensity"],
+            "duration": c["duration"],
+            "pan": c["pan"],
+        })
+    if explicit_cues:
+        # Suppress automatic shared-beat 'air' swells when an explicit sound cue already lands nearby
+        sfx = [
+            item for item in sfx
+            if not (isinstance(item, tuple) and item[0] == "air" and any(abs(item[1] - ec["t"]) < 0.45 for ec in explicit_cues))
+        ] + explicit_cues
+
+    mix_audio(paths["narration"] if has_voice else None, has_voice, music, level, dur, mix, lifts, sfx if use_sfx else ())
+    return bool(music)
+
+
+def build(project, style_arg=None, *, include_audio=True, hf_dir=None):
     paths = project_paths(project)
     script = parse_script(paths["script"])
     aspect_name, (W, H) = resolve_aspect(script)
@@ -608,7 +627,7 @@ def build(project, style_arg=None):
 
     total = frames(duration)
     dur = total / FPS
-    hf = os.path.join(paths["root"], "hf")
+    hf = hf_dir if hf_dir is not None else os.path.join(paths["root"], "hf")
     shutil.rmtree(os.path.join(hf, "graphics"), ignore_errors=True)
     A = os.path.join(hf, "assets")
     media_dst = os.path.join(A, "media")
@@ -730,7 +749,8 @@ def build(project, style_arg=None):
         mount_t1 = min((total - 0.5) / FPS, t1 + ov_out)
         mount_d = max(1 / FPS, mount_t1 - mount_t0)
         sid = sc["id"]
-        inner = render_primitive(sc, i, mount_t0, mount_d, W, H, safe_w, safe_h, A, hf, final_rows, prev_card, js, sfx, script["mode"])
+        inner = render_primitive(sc, i, mount_t0, mount_d, W, H, safe_w, safe_h, A, hf, final_rows,
+                                 prev_card, js, sfx, script["mode"], project_root=paths["root"])
         for beat_t in sp["shared_beats"]:
             sfx.append(("air", beat_t))
         prev_card = sc["visual"] if sc["visual"]["type"] == "card" else None
@@ -785,46 +805,21 @@ def build(project, style_arg=None):
                 f'<span class="band" data-layout-allow-caption-zone>{" ".join(inner_cap)}</span></div>'
             )
 
-    # Audio mix
-    music = setting(script, "music")
-    if music and music.lower() != "none":
-        m_low = music.strip().lower()
-        if m_low == "auto" or m_low.startswith("synth"):
-            music = music.strip()
-        else:
-            music = music if os.path.isabs(music) else os.path.join(paths["root"], music)
-            if not os.path.isfile(music):
-                die(f"music file not found: {music}")
-    else:
-        music = None
-    default_lvl = "-19" if has_voice else "-14"
-    level = float(re.findall(r"-?[\d.]+", setting(script, "music level", default_lvl))[0])
-    lifts = [tuple(float(x) for x in r.split("-")) for r in re.findall(r"\d+(?:\.\d+)?-\d+(?:\.\d+)?", setting(script, "music lift", ""))]
-    use_sfx = (setting(script, "sound effects") or style.get("sound_effects", "subtle")).lower() in ("subtle", "on", "studio", "auto")
-
-    explicit_cues = []
-    for c in script.get("sounds", []):
-        t_cue = resolve_cue_time(c["anchor"], scenes, words, dur)
-        explicit_cues.append({
-            "kind": c["kind"],
-            "t": t_cue,
-            "intensity": c["intensity"],
-            "duration": c["duration"],
-            "pan": c["pan"],
-        })
-    if explicit_cues:
-        # Suppress automatic shared-beat 'air' swells when an explicit sound cue already lands nearby
-        sfx = [
-            item for item in sfx
-            if not (isinstance(item, tuple) and item[0] == "air" and any(abs(item[1] - ec["t"]) < 0.45 for ec in explicit_cues))
-        ] + explicit_cues
-
-    mix = os.path.join(A, "mix.wav")
-    mix_audio(paths["narration"] if has_voice else None, has_voice, music, level, dur, mix, lifts, sfx if use_sfx else ())
+    mix = None
+    audio = ""
+    has_music = False
+    composition_duration = f"{(total - 0.25) / FPS:.4f}"
+    if include_audio:
+        mix = os.path.join(A, "mix.wav")
+        has_music = build_audio(paths, script, style, scenes, words, dur, has_voice, sfx, mix)
+        audio = (
+            f'  <audio id="mix" src="assets/mix.wav" data-start="0" '
+            f'data-duration="{composition_duration}" data-track-index="200"></audio>\n'
+        )
 
     scale_css = "0.78" if portrait else ("0.84" if square else "1")
     page = PAGE.format(
-        dur=f"{(total - 0.25) / FPS:.4f}",
+        dur=composition_duration,
         W=W, H=H, faces=face_css,
         bg=css_color(th["background"]),
         surface=css_color(th["surface"]),
@@ -853,13 +848,14 @@ def build(project, style_arg=None):
         scale=scale_css,
         hosts="\n".join(hosts),
         caps="\n  ".join(caps),
+        audio=audio,
         script="\n".join(js),
     )
     open(os.path.join(hf, "index.html"), "w", encoding="utf-8").write(page)
     print(f"Built {len(scenes)} scenes ({W}x{H}) and {len(track)} captions ({dur:.2f}s).")
     return hf, mix, dur, {
         "aspect": aspect_name, "captions_on": captions_on,
-        "loudness_target": has_voice or bool(music), "scenes": scenes,
+        "loudness_target": has_voice or has_music, "scenes": scenes,
     }
 
 
@@ -982,8 +978,7 @@ html, body {{ margin: 0; width: 100%; height: 100%; overflow: hidden; background
   <div id="captions" data-layout-allow-caption-zone>
   {caps}
   </div>
-  <audio id="mix" src="assets/mix.wav" data-start="0" data-duration="{dur}" data-track-index="200"></audio>
-</div>
+{audio}</div>
 <script>
 window.__timelines = window.__timelines || {{}};
 const tl = gsap.timeline({{ paused: true }});

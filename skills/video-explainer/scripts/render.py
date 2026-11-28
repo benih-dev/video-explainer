@@ -1,6 +1,6 @@
 """Render script.md into the finished explainer video: build HyperFrames, render, and mux audio.
 usage: render.py PROJECT [--style STYLE] [--draft] [--share] [--preview] [--at t1,t2,...]
---preview builds hf/, snapshots keyframes into work/preview/, and tiles work/preview/contact.jpg in ~3s.
+--preview builds work/preview/hf/, snapshots keyframes into work/preview/, and tiles work/preview/contact.jpg in ~3s.
 --draft renders fast for review.
 --share also writes a smaller 720p copy to renders/share/.
 Output: renders/<project>-vN.mp4 (1080p on 16:9). A draft keeps one earlier draft;
@@ -74,12 +74,15 @@ def main():
         die("HyperFrames needs Node.js 22 or newer: https://nodejs.org")
 
     paths = project_paths(a.project)
-    hf, mix, dur, qa_inputs = build(a.project, a.style)
+    prev_dir = os.path.join(paths["work"], "preview")
+    hf, mix, dur, qa_inputs = build(
+        a.project, a.style, include_audio=not a.preview,
+        hf_dir=os.path.join(prev_dir, "hf") if a.preview else None,
+    )
     aspect_name = qa_inputs["aspect"]
     hyperframes("lint", hf)
 
     if a.preview:
-        prev_dir = os.path.join(paths["work"], "preview")
         os.makedirs(prev_dir, exist_ok=True)
         for old_png in glob.glob(os.path.join(prev_dir, "*.png")):
             os.remove(old_png)
