@@ -3,19 +3,19 @@ frame, and clicks Send. The server persists notes and keeps playing; an agent po
 Keep this file identical everywhere it is bundled."""
 import html, json, os, re, shutil, subprocess, sys, threading, time, webbrowser, uuid
 from urllib.request import urlopen
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 CSS = """
 :root, :root[data-theme="dark"] {
   --canvas: #171614; --rail: #1f1e1b; --card: #262420; --card-border: #34322d; --hair: #2f2d29;
-  --strong-border: #403d37; --txt: #eae7e0; --strong-txt: #f4f1ea; --mute: #9c968a; --faint: #6e6961;
+  --strong-border: #403d37; --txt: #eae7e0; --strong-txt: #f4f1ea; --mute: #9c968a;
   --soft: #2c2a26; --chip: #2e2c27; --input-bg: #1c1b18; --focus: #4d4941; --danger: #d9705f;
   --btn-bg: #f0ede6; --btn-fg: #1b1a16; --band: #2a2825; --band-alt: #24221f; --band-cur: #3a3631; --pin: #e0a800;
 }
 :root[data-theme="light"] {
   --canvas: #eceae4; --rail: #fbfaf7; --card: #ffffff; --card-border: #e9e7e0; --hair: #e4e2db;
-  --strong-border: #d9d5c9; --txt: #26241e; --strong-txt: #1b1a16; --mute: #8b877d; --faint: #b6b2a8;
+  --strong-border: #d9d5c9; --txt: #26241e; --strong-txt: #1b1a16; --mute: #625d53;
   --soft: #f2f0ea; --chip: #f4f2ec; --input-bg: #fdfcfa; --focus: #c2beb4; --danger: #b23b2e;
   --btn-bg: #1b1a16; --btn-fg: #fbfaf7; --band: #dfdcd4; --band-alt: #e6e3dc; --band-cur: #cfcbc1; --pin: #c99500;
 }
@@ -36,10 +36,10 @@ body { background: var(--canvas); color: var(--txt); font: 13px/1.5 -apple-syste
 .play { width: 30px; height: 30px; border-radius: 50%; border: 1px solid var(--strong-border); background: var(--card); display: flex; align-items: center; justify-content: center; cursor: pointer; font-size: 11px; }
 .play:hover { border-color: var(--focus); }
 .tc { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--strong-txt); }
-.tc span { color: var(--faint); }
+.tc span { color: var(--mute); }
 .chip { padding: 2px 8px; border-radius: 999px; background: var(--chip); color: var(--mute); font-size: 11px; font-weight: 600; }
 #bar { position: relative; height: 28px; border-radius: 6px; overflow: hidden; background: var(--band); cursor: pointer; user-select: none; }
-.band { position: absolute; top: 0; bottom: 0; background: var(--band); border-right: 1px solid var(--canvas); font: 10px ui-monospace, monospace; color: var(--faint); padding: 7px 0 0 5px; overflow: hidden; white-space: nowrap; }
+.band { position: absolute; top: 0; bottom: 0; background: var(--band); border-right: 1px solid var(--canvas); font: 10px ui-monospace, monospace; color: var(--mute); padding: 7px 0 0 5px; overflow: hidden; white-space: nowrap; }
 .band:nth-child(even) { background: var(--band-alt); }
 .band.cur { background: var(--band-cur); color: var(--strong-txt); }
 .band.nolabel { color: transparent; }
@@ -50,7 +50,7 @@ body { background: var(--canvas); color: var(--txt); font: 13px/1.5 -apple-syste
 .rail-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 12px 12px; }
 .rail-head { display: flex; align-items: center; gap: 7px; padding: 0 4px 10px; }
 .section { font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--mute); }
-.dim { color: var(--faint); font-size: 11px; }
+.dim { color: var(--mute); font-size: 11px; }
 .icon-btn { width: 26px; height: 26px; display: flex; align-items: center; justify-content: center; border: 1px solid var(--hair); border-radius: 7px; background: var(--soft); font-size: 12.5px; line-height: 1; cursor: pointer; }
 .icon-btn:hover { border-color: var(--strong-border); color: var(--strong-txt); }
 .push { margin-left: auto; }
@@ -64,12 +64,12 @@ kbd { font: 10.5px ui-monospace, monospace; padding: 1px 5px; border: 1px solid 
 .compose-head { display: flex; align-items: center; gap: 7px; margin-bottom: 9px; }
 textarea { width: 100%; padding: 8px 10px; border: 1px solid var(--hair); border-radius: 6px; background: var(--input-bg); font-size: 13px; line-height: 1.5; resize: none; outline: none; }
 textarea:focus { border-color: var(--focus); background: var(--card); }
+textarea::placeholder { color: var(--mute); opacity: 1; }
 #note { min-height: 72px; }
 .compose-foot { display: flex; align-items: center; gap: 8px; margin-top: 9px; }
 .btn { padding: 6px 12px; border: 1px solid var(--btn-bg); border-radius: 6px; background: var(--btn-bg); color: var(--btn-fg); font-size: 12px; font-weight: 500; cursor: pointer; }
-.btn:disabled { border-color: var(--hair); background: var(--soft); color: var(--faint); cursor: default; }
 .cards { display: flex; flex-direction: column; gap: 8px; }
-.empty { padding: 8px 4px; color: var(--faint); font-size: 12px; }
+.empty { padding: 8px 4px; color: var(--mute); font-size: 12px; }
 .comment { padding: 11px 12px; border: 1px solid var(--card-border); border-radius: 8px; background: var(--card); cursor: pointer; }
 .comment:hover { border-color: var(--strong-border); }
 .comment.now { border-color: var(--pin); }
@@ -77,13 +77,14 @@ textarea:focus { border-color: var(--focus); background: var(--card); }
 .comment:hover .del { opacity: 1; }
 .comment-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
 .comment p { font-size: 13px; line-height: 1.5; white-space: pre-wrap; }
-.del { margin-left: auto; border: 0; background: none; color: var(--faint); font-size: 11px; cursor: pointer; }
+.del { margin-left: auto; border: 0; background: none; color: var(--mute); font-size: 11px; cursor: pointer; }
 .del:hover { color: var(--danger); }
 .rail-foot { flex: none; padding: 12px; border-top: 1px solid var(--hair); display: flex; flex-direction: column; gap: 8px; }
 #overall { min-height: 38px; max-height: 120px; font-size: 12.5px; }
-.key { margin-left: 6px; opacity: .6; font-size: 11px; }
+.key { margin-left: 6px; font-size: 11px; }
 .btn:not(:disabled) { cursor: pointer; }
 .send { width: 100%; padding: 10px 12px; border: 1px solid var(--btn-bg); border-radius: 6px; background: var(--btn-bg); color: var(--btn-fg); font-size: 12.5px; font-weight: 500; cursor: pointer; }
+.btn:disabled, .send:disabled { border-color: var(--hair); background: var(--soft); color: var(--mute); cursor: not-allowed; }
 #status { min-height: 16px; color: var(--mute); font-size: 11.5px; text-align: center; }
 @media (max-aspect-ratio: 4/5) {   /* phone or portrait window: video and timeline on top, comments below */
   body { flex-direction: column; }
@@ -101,9 +102,11 @@ const fmt = (t) => `${Math.floor(t / 60)}:${(t % 60).toFixed(2).padStart(5, "0")
 const short = (id) => String(id).replace(/^s0+(?=\d)/, "s");
 const sceneAt = (t) => SCENES.find((s) => t >= s.start && t < s.end) || SCENES[SCENES.length - 1];
 const store = (k, val) => { try { if (val === undefined) return localStorage.getItem(k); localStorage.setItem(k, val); } catch {} };
+const VIDEO = v.getAttribute("src").split("?")[0];
 const KEY = "review:" + JSON.stringify([location.pathname, v.getAttribute("src")]);
 let state; try { state = JSON.parse(store(KEY)) || { comments: [] }; } catch { state = { comments: [] }; }
 state.overall = state.overall || "";
+const hasNotes = () => state.comments.length > 0 || state.overall.trim() !== "";
 const save = () => store(KEY, JSON.stringify(state));
 
 // Start in the light theme; preserve choices made in this version.
@@ -191,23 +194,23 @@ function render() {
   });
   updateSend();
 }
-const hasNotes = () => state.comments.length > 0 || state.overall.trim() !== "";
 const updateSend = () => { $("send").textContent = hasNotes() || note.value.trim() ? "Send notes" : "Looks good"; };
 $("overall").value = state.overall;
-$("overall").oninput = () => { state.overall = $("overall").value; save(); updateSend(); };
+let overallRevision = 0;
+$("overall").oninput = () => { overallRevision++; state.overall = $("overall").value; save(); updateSend(); };
 // Highlight the comment nearest the playhead.
 v.addEventListener("timeupdate", () => document.querySelectorAll(".comment").forEach((el) => el.classList.toggle("now", Math.abs(+el.dataset.t - v.currentTime) < 1.5)));
 function add() {
   const text = note.value.trim();
   if (!text) return;
   const t = +(+(note.dataset.t ?? v.currentTime)).toFixed(3), s = sceneAt(t); delete note.dataset.t;
-  state.comments.push({ t, scene: s.id, scene_start: s.start, scene_end: s.end, note: text });
+  state.comments.push({ t, scene: s.id, scene_start: s.start, scene_end: s.end, note: text, video: VIDEO });
   note.value = ""; $("add").disabled = true; save(); render(); note.blur();
 }
 // Commenting never pauses: the note keeps the time you started typing.
 note.onfocus = () => { if (!note.value.trim()) note.dataset.t = v.currentTime; };
 note.oninput = () => { $("add").disabled = !note.value.trim(); updateSend(); };
-note.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); add(); } if (e.key === "Escape") { note.value = ""; delete note.dataset.t; $("add").disabled = true; note.blur(); } };
+note.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); add(); } if (e.key === "Escape") note.blur(); };
 $("overall").onkeydown = (e) => { if (e.key === "Escape") $("overall").blur(); };
 $("add").onclick = add;
 
@@ -227,13 +230,17 @@ addEventListener("keydown", (e) => {
 
 $("send").onclick = async () => {
   if (note.value.trim()) add();
+  const submittedComments = new Set(state.comments);
+  const submittedOverall = state.overall.trim(), submittedOverallRevision = overallRevision;
+  const approved = !submittedComments.size && !submittedOverall;
   $("send").disabled = true; $("status").textContent = "Sending…";
   try {
     const r = await fetch("/api/feedback", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ video: v.getAttribute("src").split("?")[0], comments: state.comments, overall: state.overall.trim() }) });
+      body: JSON.stringify({ video: VIDEO, comments: [...submittedComments], overall: submittedOverall }) });
     if (!r.ok) throw new Error(r.status);
-    const approved = !hasNotes();
-    state = { comments: [], overall: "" }; $("overall").value = ""; save(); render();
+    state.comments = state.comments.filter((c) => !submittedComments.has(c));
+    if (overallRevision === submittedOverallRevision) state.overall = $("overall").value = "";
+    save(); render();
     const delivery = await r.json();
     $("status").textContent = delivery.agent === "listening" ? (approved ? "Approval sent to the listening agent." : "Sent to the listening agent. Edits will appear here.") : "Saved. Agent is not listening yet; your notes are queued.";
     $("send").disabled = false;
@@ -287,7 +294,7 @@ def write_page(root, page, video, scenes):
     """Write the review page for video. scenes: [{id, start, end, layout, visual, spoken}] covering the whole video."""
     dur, fps = probe(video)
     revision = os.stat(video).st_mtime_ns
-    src = "/" + os.path.relpath(video, root) + f"?v={revision}"
+    src = video_key(root, video) + f"?v={revision}"
     os.makedirs(os.path.dirname(page), exist_ok=True)
     poster = os.path.join(os.path.dirname(page), "poster.jpg")
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", video, "-frames:v", "1", "-q:v", "3", poster], check=True)
@@ -296,42 +303,51 @@ def write_page(root, page, video, scenes):
     atomic_text(page, content)
 
 
-def save_frames(data, video, out_dir):
+def save_frames(data, video, out_dir, comment_videos=None):
     """Save the frame under each comment, so the agent sees what the reviewer paused on. Returns {index: path}."""
     os.makedirs(out_dir, exist_ok=True)
     for f in os.listdir(out_dir):
         os.remove(os.path.join(out_dir, f))
     frames = {}
-    last_frame = None
+    last_frames = {}
     cmd = ["ffmpeg", "-v", "error", "-y"]
-    source = ["-i", video]
     image = ["-vf", "scale=540:-2", "-q:v", "4"]
     for i, c in enumerate(data.get("comments", [])):
+        c_video = comment_videos[i] if comment_videos is not None else video
+        source = ["-i", c_video]
         path = os.path.join(out_dir, f"{i + 1:02d}-{c['t']:.2f}.jpg")
         r = subprocess.run(cmd + ["-ss", f"{c['t']:.3f}"] + source + ["-frames:v", "1"] + image + [path], capture_output=True)
         if r.returncode == 0 and not os.path.exists(path):
-            if last_frame is not None:
-                shutil.copyfile(last_frame, path)
+            if c_video in last_frames:
+                shutil.copyfile(last_frames[c_video], path)
             else:
                 output = source + ["-vsync", "0", "-update", "1"] + image + [path]
                 r = subprocess.run(cmd + ["-sseof", "-2"] + output, capture_output=True)
                 if r.returncode != 0 or not os.path.exists(path):
                     r = subprocess.run(cmd + output, capture_output=True)
                 if r.returncode == 0 and os.path.exists(path):
-                    last_frame = path
+                    last_frames[c_video] = path
         if r.returncode == 0 and os.path.exists(path):
             frames[i] = path
     return frames
 
 
-def notes_markdown(data, scenes, video, frames=None, words=None):
+def notes_markdown(data, scenes, video, frames=None, words=None, comment_contexts=None):
     by_id = {s["id"]: s for s in scenes}
     frames = frames or {}
-    lines = [f"# Review notes: {os.path.basename(video)}", ""]
+    base_name = os.path.basename(video)
+    lines = [f"# Review notes: {base_name}", ""]
     for i, c in enumerate(data.get("comments", [])):
-        s = by_id.get(c["scene"], {})
-        lines += [f"## {fmt(c['t'])} · {short(c['scene'])} ({s.get('layout', '')}, {s.get('visual', '')})",
-                  f"Says: “{words_between(words, c['t'] - 5, c['t'] + 2) if words else s.get('spoken', '')}”"] + ([f"Frame: {frames[i]}"] if i in frames else []) + ["", c["note"], ""]
+        if comment_contexts is not None:
+            c_video, c_scenes, c_words = comment_contexts[i]
+            s = {sc["id"]: sc for sc in c_scenes}.get(c["scene"], {})
+        else:
+            c_video, c_words = video, words
+            s = by_id.get(c["scene"], {})
+        c_name = os.path.basename(c_video)
+        rev_tag = f" · {c_name}" if c_name != base_name else ""
+        lines += [f"## {fmt(c['t'])} · {short(c['scene'])} ({s.get('layout', '')}, {s.get('visual', '')}){rev_tag}",
+                  f"Says: “{words_between(c_words, c['t'] - 5, c['t'] + 2) if c_words else s.get('spoken', '')}”"] + ([f"Frame: {frames[i]}"] if i in frames else []) + ["", c["note"], ""]
     if data.get("overall"):
         lines += ["## Overall", data["overall"], ""]
     if len(lines) == 2:
@@ -430,6 +446,63 @@ def handle_review_control():
     return True
 
 
+def video_key(root, video):
+    rel = os.path.relpath(os.path.abspath(video), os.path.abspath(root))
+    return "/" + rel.replace(os.sep, "/")
+
+
+def record_context(root, work, video, scenes, words=None):
+    path = os.path.join(work, "review-context.json")
+    existing = read_json(path, {})
+    if not isinstance(existing, dict):
+        existing = {}
+    revisions = dict(existing["revisions"]) if isinstance(existing.get("revisions"), dict) else {}
+    if existing.get("video") and not revisions:
+        prev_video = os.path.abspath(existing["video"])
+        revisions[video_key(root, prev_video)] = {
+            "video": prev_video,
+            "scenes": existing.get("scenes", []),
+            "words": existing.get("words"),
+        }
+    abs_video = os.path.abspath(video)
+    revisions[video_key(root, abs_video)] = {
+        "video": abs_video,
+        "scenes": scenes,
+        "words": words,
+    }
+    payload = {
+        "video": abs_video,
+        "scenes": scenes,
+        "words": words,
+        "revisions": revisions,
+    }
+    atomic_text(path, json.dumps(payload))
+    return payload
+
+
+def resolve_context(root, context, requested_video, default_video, default_scenes, default_words):
+    if not isinstance(context, dict):
+        context = {}
+    current_video = context.get("video", default_video)
+    current_scenes = context.get("scenes", default_scenes)
+    current_words = context.get("words", default_words)
+    if not requested_video:
+        return current_video, current_scenes, current_words
+
+    req_path = unquote(urlsplit(requested_video).path)
+    revisions = context.get("revisions") if isinstance(context.get("revisions"), dict) else {}
+    rev = revisions.get(req_path)
+    if isinstance(rev, dict) and isinstance(rev.get("video"), str):
+        return rev["video"], rev.get("scenes", []), rev.get("words")
+
+    if current_video and video_key(root, current_video) == req_path:
+        return current_video, current_scenes, current_words
+    if default_video and video_key(root, default_video) == req_path:
+        return default_video, default_scenes, default_words
+
+    raise ValueError(f"Unknown review video: {requested_video}")
+
+
 def build_server(root, page, feedback, scenes, video, port, words=None):
     work = os.path.dirname(os.path.abspath(feedback))
 
@@ -465,20 +538,31 @@ def build_server(root, page, feedback, scenes, video, port, words=None):
                 data = json.loads(self.rfile.read(length))
                 if not isinstance(data, dict) or not isinstance(data.get("comments", []), list) or not isinstance(data.get("overall", ""), str):
                     raise ValueError("Invalid feedback")
+                if "video" in data and data["video"] is not None and not isinstance(data["video"], str):
+                    raise ValueError("Invalid video")
                 for c in data.get("comments", []):
                     if not isinstance(c, dict) or not isinstance(c.get("t"), (int, float)) or not isinstance(c.get("note"), str) or not isinstance(c.get("scene"), str):
                         raise ValueError("Invalid comment")
+                    if "video" in c and c["video"] is not None and not isinstance(c["video"], str):
+                        raise ValueError("Invalid comment video")
+                context = read_json(os.path.join(work, "review-context.json"), {})
+                target_video, target_scenes, target_words = resolve_context(
+                    root, context, data.get("video"), video, scenes, words
+                )
+                comment_contexts = [
+                    resolve_context(root, context, c.get("video") or data.get("video"), video, scenes, words)
+                    for c in data.get("comments", [])
+                ]
             except (ValueError, TypeError):
                 return self.send_error(400)
             batch_id = f"{time.time_ns()}-{uuid.uuid4().hex[:8]}"
-            context = read_json(os.path.join(work, "review-context.json"), {})
-            current_video = context.get("video", video)
-            frames = save_frames(data, current_video, os.path.join(work, "review-frames", batch_id))
-            markdown = notes_markdown(data, context.get("scenes", scenes), current_video, frames, context.get("words", words))
+            frames = save_frames(data, target_video, os.path.join(work, "review-frames", batch_id),
+                                 [ctx[0] for ctx in comment_contexts])
+            markdown = notes_markdown(data, target_scenes, target_video, frames, target_words, comment_contexts)
             folder = os.path.join(work, "feedback-batches")
             markdown_path = os.path.join(folder, batch_id + ".md")
             atomic_text(markdown_path, markdown)
-            batch = {"status": "feedback", "batch_id": batch_id, "feedback_path": markdown_path,
+            batch = {"status": "feedback", "batch_id": batch_id, "video": target_video, "feedback_path": markdown_path,
                      "feedback": markdown, "approved": not data.get("comments") and not data.get("overall", "").strip()}
             atomic_text(os.path.join(folder, batch_id + ".json"), json.dumps(batch))
             atomic_text(feedback, markdown)
@@ -537,7 +621,7 @@ def build_server(root, page, feedback, scenes, video, port, words=None):
 def serve(root, page, feedback, scenes, video, port, open_browser, timeout, words=None):
     """Keep media available across submissions; the agent listens with a separate foreground poll."""
     work = os.path.dirname(os.path.abspath(feedback))
-    atomic_text(os.path.join(work, "review-context.json"), json.dumps({"video": video, "scenes": scenes, "words": words}))
+    record_context(root, work, video, scenes, words)
     info_path = os.path.join(work, "review-server.json")
     info = read_json(info_path, {})
     existing = info.get("url", "")
