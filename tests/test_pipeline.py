@@ -211,6 +211,22 @@ Captions: off
                 common.parse_script(md)
             self.assertIn("line 4", str(cm.exception))
 
+    def test_nonfinite_scene_times_exit_with_line_number(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            md = os.path.join(tmp, "script.md")
+            for column in ("start", "end"):
+                for value in ("nan", "inf", "-inf", "1e999"):
+                    with self.subTest(column=column, value=value):
+                        start, end = (value, "2") if column == "start" else ("0", value)
+                        write_text(md, f"""## Scenes
+| id | start | end | visual |
+|---|---|---|---|
+| s01 | {start} | {end} | title: Hi ; Sub |
+""")
+                        with self.assertRaises(SystemExit) as cm:
+                            common.parse_script(md)
+                        self.assertIn(f"script.md line 4: {column} '{value}' must be finite", str(cm.exception))
+
     def test_parse_json_output_ignores_leading_brackets(self):
         raw = '[hyperframes] browserGpuMode probe -> hardware\n{\n  "ok": true,\n  "lint": {"errorCount": 0}\n}\n'
         obj = common.parse_json_output(raw, "check")
@@ -434,16 +450,12 @@ draft.dispatchEvent(new Event("input"));
 video.currentTime = 1.5;
 video.dispatchEvent(new Event("seeked"));
 const pending = label();
+draft.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+const afterEscape = label();
 document.getElementById("add").click();
 const saved = document.querySelector(".comment .chip").textContent;
 const afterAdd = label();
-draft.focus();
-draft.value = "Discard this";
-draft.dispatchEvent(new Event("input"));
-video.currentTime = 0.5;
-video.dispatchEvent(new Event("timeupdate"));
-draft.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-document.getElementById("status").textContent = "RESULT" + JSON.stringify({ pending, saved, afterAdd, afterEscape: label() }) + "END";
+document.getElementById("status").textContent = "RESULT" + JSON.stringify({ pending, afterEscape, saved, afterAdd }) + "END";
 </script>"""
         with tempfile.TemporaryDirectory() as tmp:
             video = os.path.join(tmp, "renders", "demo.mp4")
@@ -462,8 +474,46 @@ document.getElementById("status").textContent = "RESULT" + JSON.stringify({ pend
         result = json.loads(found.group(1))
         self.assertEqual(result["saved"], "0:00.00 · s1")
         self.assertEqual(result["pending"], result["saved"])
+        self.assertEqual(result["afterEscape"], result["saved"])
         self.assertEqual(result["afterAdd"], "0:01.50 · s2")
-        self.assertEqual(result["afterEscape"], "0:00.50 · s1")
+
+    def test_escape_keeps_frame_note_draft(self):
+        chrome = subprocess.run(common.hf_cmd("browser", "path"), capture_output=True, text=True, env=common.hf_env()).stdout.strip().splitlines()
+        self.assertTrue(chrome and os.path.isfile(chrome[-1]), "HyperFrames has no Chrome yet: run setup.sh")
+        check = """<script>
+const draft = document.getElementById("note");
+draft.focus();
+const timestamp = draft.dataset.t;
+draft.value = "  Hold this frame longer.\\nKeep the title visible.  ";
+draft.dispatchEvent(new Event("input", { bubbles: true }));
+draft.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+const result = {
+  text: draft.value,
+  blurred: document.activeElement !== draft,
+  keepsTimestamp: draft.dataset.t === timestamp,
+  canAdd: !document.getElementById("add").disabled,
+  sendLabel: document.getElementById("send").textContent,
+};
+document.getElementById("status").textContent = "RESULT" + JSON.stringify(result) + "END";
+</script>"""
+        with tempfile.TemporaryDirectory() as tmp:
+            video = os.path.join(tmp, "renders", "demo.mp4")
+            page = os.path.join(tmp, "work", "review", "index.html")
+            make_test_video(video, dur=2.0)
+            review_page.write_page(tmp, page, video, [{"id": "s01", "start": 0, "end": 2.0, "layout": "full", "visual": "graphic", "spoken": ""}])
+            write_text(page, read_text(page).replace("</body>", check + "</body>", 1))
+            dom = subprocess.run([chrome[-1], "--headless=new", "--disable-gpu", "--virtual-time-budget=3000",
+                                  f"--user-data-dir={os.path.join(tmp, 'chrome')}", "--dump-dom", "file://" + page],
+                                 capture_output=True, text=True, timeout=60).stdout
+        found = re.search(r"RESULT(.*?)END", html.unescape(dom))
+        self.assertIsNotNone(found, f"Review page self-check did not run:\n{dom[-2000:]}")
+        self.assertEqual(json.loads(found.group(1)), {
+            "text": "  Hold this frame longer.\nKeep the title visible.  ",
+            "blurred": True,
+            "keepsTimestamp": True,
+            "canAdd": True,
+            "sendLabel": "Send notes",
+        })
 
     def test_space_activates_focused_buttons_and_toggles_playback_elsewhere(self):
         chrome = subprocess.run(common.hf_cmd("browser", "path"), capture_output=True, text=True, env=common.hf_env()).stdout.strip().splitlines()
@@ -504,6 +554,78 @@ document.getElementById("status").textContent = "RESULT" + JSON.stringify(result
         self.assertEqual(result["page"], {"prevented": True, "toggles": 1})
         self.assertFalse(result["mouseClickKeepsFocus"], "A mouse click should hand Space back to playback")
         self.assertTrue(result["keyboardClickKeepsFocus"])
+
+    def test_send_clears_only_submitted_review_notes(self):
+        chrome = subprocess.run(common.hf_cmd("browser", "path"), capture_output=True, text=True, env=common.hf_env()).stdout.strip().splitlines()
+        self.assertTrue(chrome and os.path.isfile(chrome[-1]), "HyperFrames has no Chrome yet: run setup.sh")
+        check = """<script>
+(async () => {
+  const setNote = (id, text) => {
+    $(id).value = text;
+    $(id).dispatchEvent(new Event("input"));
+  };
+  let finish, posted;
+  window.fetch = (url, options) => {
+    if (url !== "/api/feedback") return Promise.resolve({ json: async () => ({}) });
+    posted = JSON.parse(options.body);
+    return new Promise(resolve => { finish = () => resolve({ ok: true, json: async () => ({ agent: "listening" }) }); });
+  };
+  const draft = () => ({
+    overall: $("overall").value,
+    comments: Array.from($("list").querySelectorAll("p"), p => p.textContent),
+    saved: JSON.parse(localStorage.getItem(KEY)),
+    action: $("send").textContent,
+    status: $("status").textContent,
+  });
+  setNote("overall", "  First overall note  ");
+  setNote("note", "Frame note");
+  const first = $("send").onclick();
+  const sent = { overall: posted.overall, comments: posted.comments.map(c => c.note) };
+  setNote("overall", "Second overall note");
+  // The new frame note has the same text and timestamp as the submitted one.
+  setNote("note", "Frame note");
+  $("add").click();
+  finish();
+  await first;
+  const pending = draft();
+  const second = $("send").onclick();
+  finish();
+  await second;
+  const cleared = draft();
+  const approval = $("send").onclick();
+  setNote("overall", "Note typed during approval");
+  finish();
+  await approval;
+  const approved = draft();
+  $("status").textContent = "RESULT" + JSON.stringify({ sent, pending, cleared, approved }) + "END";
+})();
+</script>"""
+        with tempfile.TemporaryDirectory() as tmp:
+            video = os.path.join(tmp, "renders", "demo.mp4")
+            page = os.path.join(tmp, "work", "review", "index.html")
+            make_test_video(video, dur=2.0)
+            review_page.write_page(tmp, page, video, [{"id": "s01", "start": 0, "end": 2.0, "layout": "full", "visual": "graphic", "spoken": ""}])
+            write_text(page, read_text(page).replace("</body>", check + "</body>", 1))
+            dom = subprocess.run([chrome[-1], "--headless=new", "--disable-gpu", "--virtual-time-budget=3000",
+                                  f"--user-data-dir={os.path.join(tmp, 'chrome')}", "--dump-dom", "file://" + page],
+                                 capture_output=True, text=True, timeout=60, check=True).stdout
+        found = re.search(r"RESULT(.*?)END", html.unescape(dom))
+        self.assertIsNotNone(found, f"Review page self-check did not run:\n{dom[-2000:]}")
+        result = json.loads(found.group(1))
+        self.assertEqual(result["sent"], {"overall": "First overall note", "comments": ["Frame note"]})
+        for stage, overall, comments, action, status in (
+            ("pending", "Second overall note", ["Frame note"], "Send notes", "Sent to the listening agent. Edits will appear here."),
+            ("cleared", "", [], "Looks good", "Sent to the listening agent. Edits will appear here."),
+            ("approved", "Note typed during approval", [], "Send notes", "Approval sent to the listening agent."),
+        ):
+            with self.subTest(stage=stage):
+                current = result[stage]
+                self.assertEqual(current["overall"], overall)
+                self.assertEqual(current["comments"], comments)
+                self.assertEqual(current["saved"]["overall"], overall)
+                self.assertEqual([c["note"] for c in current["saved"]["comments"]], comments)
+                self.assertEqual(current["action"], action)
+                self.assertEqual(current["status"], status)
 
 
 class ReviewServerTests(unittest.TestCase):
@@ -868,10 +990,15 @@ Sound effects: on
             self._run_py("render.py", proj, "--preview")
             self.assertTrue(os.path.isdir(os.path.join(proj, "work", "preview")))
             self.assertTrue(os.path.isfile(os.path.join(proj, "work", "preview", "contact.jpg")))
+            mix_wav = os.path.join(proj, "hf", "assets", "mix.wav")
+            self.assertFalse(os.path.exists(mix_wav))
+            self.assertNotIn('id="mix"', read_text(os.path.join(proj, "hf", "index.html")))
             self._run_py("render.py", proj, "--draft", "--share")
+            self.assertTrue(os.path.isfile(mix_wav))
             self.assertTrue(os.path.isfile(os.path.join(proj, "renders", "world-demo-v1.mp4")))
             self.assertTrue(os.path.isfile(os.path.join(proj, "renders", "share", "world-demo-v1.mp4")))
             index_html = read_text(os.path.join(proj, "hf", "index.html"))
+            self.assertIn('id="mix"', index_html)
             self.assertEqual(index_html.count('data-composition-src="graphics/s01.html"'), 1)
             self.assertNotIn('graphics/s02.html', index_html)
             self.assertTrue(os.path.isfile(os.path.join(proj, "hf", "assets", "stage.js")))
@@ -1005,6 +1132,22 @@ Sound effects: subtle
             read_text(os.path.join(REPO_ROOT, "agents", "openai.yaml")),
             read_text(os.path.join(REPO_ROOT, "skills", "video-explainer", "agents", "openai.yaml")),
         )
+
+
+class ReviewContrastTests(unittest.TestCase):
+    def test_secondary_text_meets_wcag_aa_in_both_themes(self):
+        def luminance(color):
+            rgb = [int(color[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+            linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
+            return sum(c * weight for c, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
+
+        for theme in ("light", "dark"):
+            block = review_page.CSS.split(f':root[data-theme="{theme}"] {{', 1)[1].split("}", 1)[0]
+            palette = dict(re.findall(r"--([\w-]+): #([0-9a-f]{6})", block))
+            for surface in ("band", "band-alt", "canvas", "rail", "card", "chip", "input-bg", "soft"):
+                with self.subTest(theme=theme, surface=surface):
+                    low, high = sorted((luminance(palette["mute"]), luminance(palette[surface])))
+                    self.assertGreaterEqual((high + 0.05) / (low + 0.05), 4.5)
 
 
 if __name__ == "__main__":
