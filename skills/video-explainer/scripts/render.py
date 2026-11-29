@@ -1,6 +1,6 @@
 """Render script.md into the finished explainer video: build HyperFrames, render, and mux audio.
 usage: render.py PROJECT [--style STYLE] [--draft] [--share] [--preview] [--at t1,t2,...]
---preview builds hf/, snapshots keyframes into work/preview/, and tiles work/preview/contact.jpg in ~3s.
+--preview builds work/preview/hf/, snapshots keyframes into work/preview/, and tiles work/preview/contact.jpg in ~3s.
 --draft renders fast for review.
 --share also writes a smaller 720p copy to renders/share/.
 Output: renders/<project>-vN.mp4 (1080p on 16:9). A draft keeps one earlier draft;
@@ -8,7 +8,7 @@ a final render replaces every earlier version, and later drafts leave it alone."
 import argparse, glob, math, os, re, shutil, subprocess, sys, tempfile
 
 from build import build
-from common import FPS, die, hf_cmd, hf_env, parse_script, project_paths, resolve_aspect, run
+from common import COMPOSITION_TAG, FPS, composition_id, die, hf_cmd, hf_env, project_paths, run
 
 
 def hyperframes(*args, allow_fail=False):
@@ -74,14 +74,15 @@ def main():
         die("HyperFrames needs Node.js 22 or newer: https://nodejs.org")
 
     paths = project_paths(a.project)
-    aspect_name, _ = resolve_aspect(parse_script(paths["script"]))
-    share_scale = {"16:9": "1280:720", "9:16": "720:1280", "1:1": "720:720"}[aspect_name]
-
-    hf, mix, dur = build(a.project, a.style, include_audio=not a.preview)
+    prev_dir = os.path.join(paths["work"], "preview")
+    hf, mix, dur, qa_inputs = build(
+        a.project, a.style, include_audio=not a.preview,
+        hf_dir=os.path.join(prev_dir, "hf") if a.preview else None,
+    )
+    aspect_name = qa_inputs["aspect"]
     hyperframes("lint", hf)
 
     if a.preview:
-        prev_dir = os.path.join(paths["work"], "preview")
         os.makedirs(prev_dir, exist_ok=True)
         for old_png in glob.glob(os.path.join(prev_dir, "*.png")):
             os.remove(old_png)
@@ -109,6 +110,7 @@ def main():
         return
 
     quality = "draft" if a.draft else "looks"
+    composition = composition_id(hf, **qa_inputs)
     with tempfile.TemporaryDirectory() as tmp:
         silent = os.path.join(tmp, "video.mp4")
         rendered = False
@@ -121,10 +123,12 @@ def main():
         run([
             "ffmpeg", "-v", "error", "-y", "-i", silent, "-i", mix, "-map", "0:v", "-map", "1:a",
             "-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-frames:v", str(round(dur * FPS)),
-            "-t", f"{dur:.6f}", "-movflags", "+faststart", out,
+            "-t", f"{dur:.6f}", "-metadata", f"{COMPOSITION_TAG}={composition}",
+            "-movflags", "+faststart+use_metadata_tags", out,
         ])
 
     if a.share:
+        share_scale = {"16:9": "1280:720", "9:16": "720:1280", "1:1": "720:720"}[aspect_name]
         share = os.path.join(paths["renders"], "share", os.path.basename(out))
         encode_share_copy(out, share, share_scale)
         prune(out, final=not a.draft)

@@ -337,6 +337,14 @@ Captions: off
         bed = sfx.synth_ambient_score(3.0, mood="cosmic")
         self.assertEqual(bed.shape, (3 * sfx.SR, 2))
 
+    def test_noise_sfx_is_reproducible_across_processes(self):
+        cmd = [sys.executable, "-c", "import sys, sfx; sys.stdout.buffer.write(sfx.synth_cue('whoosh').tobytes())"]
+        samples = [
+            subprocess.check_output(cmd, cwd=SCRIPTS_DIR, env=dict(os.environ, PYTHONHASHSEED=seed))
+            for seed in ("1", "2")
+        ]
+        self.assertTrue(samples[0] == samples[1], "The same cue produced different samples in two processes")
+
     def test_stage_js_exports_drift_and_stage_css_classes(self):
         stage_js_path = os.path.join(REPO_ROOT, "skills", "video-explainer", "assets", "stage.js")
         stage_css = read_text(os.path.join(REPO_ROOT, "skills", "video-explainer", "assets", "stage.css"))
@@ -851,6 +859,22 @@ Sound effects: subtle
             self._run_py("qa.py", proj)
 
             master = os.path.join(proj, "renders", "unvoiced-demo-v1.mp4")
+            last_report = read_text(os.path.join(proj, "work", "qa", "report.md"))
+            write_text(script_path, orig_script.replace("Aspect: 16:9", "Aspect: 9:16"))
+            mismatch = subprocess.run([py_runner, os.path.join(SCRIPTS_DIR, "qa.py"), proj, master],
+                                      capture_output=True, text=True)
+            self.assertNotEqual(mismatch.returncode, 0)
+            self.assertIn("does not match the composition", mismatch.stderr)
+            self.assertEqual(read_text(os.path.join(proj, "work", "qa", "report.md")), last_report)
+            write_text(script_path, orig_script)
+
+            hf_index = os.path.join(proj, "hf", "index.html")
+            write_text(hf_index, read_text(hf_index) + "<!-- A different build at the same aspect ratio. -->")
+            mismatch = subprocess.run([py_runner, os.path.join(SCRIPTS_DIR, "qa.py"), proj, master],
+                                      capture_output=True, text=True)
+            self.assertNotEqual(mismatch.returncode, 0)
+            self.assertIn("does not match the composition", mismatch.stderr)
+
             share_dir = os.path.join(proj, "renders", "share")
             self.assertTrue(os.path.isfile(master))
             self.assertFalse(os.path.exists(share_dir))
@@ -970,6 +994,10 @@ Sound effects: on
 | s05 | 6.80 | 8.60 | graphic: graphics/bp_world.html | blueprint world |
 """)
             self._run_py("narrate.py", proj)
+            self._run_py("render.py", proj, "--preview")
+            preview_html = read_text(os.path.join(proj, "work", "preview", "hf", "index.html"))
+            for name in ("photo.jpg", "demo.mp4", "avatar.png"):
+                self.assertIn(f'src="assets/media/{name}"', preview_html)
             self._run_py("render.py", proj, "--draft")
             self.assertFalse(os.path.exists(os.path.join(proj, "renders", "share")))
             self.assertTrue(os.path.isfile(os.path.join(proj, "hf", "assets", "media", "photo.jpg")))
@@ -1080,9 +1108,11 @@ Sound effects: on
             self._run_py("render.py", proj, "--preview")
             self.assertTrue(os.path.isdir(os.path.join(proj, "work", "preview")))
             self.assertTrue(os.path.isfile(os.path.join(proj, "work", "preview", "contact.jpg")))
+            preview_hf = os.path.join(proj, "work", "preview", "hf")
+            self.assertFalse(os.path.exists(os.path.join(preview_hf, "assets", "mix.wav")))
+            self.assertNotIn('id="mix"', read_text(os.path.join(preview_hf, "index.html")))
+            self.assertFalse(os.path.exists(os.path.join(proj, "hf")))
             mix_wav = os.path.join(proj, "hf", "assets", "mix.wav")
-            self.assertFalse(os.path.exists(mix_wav))
-            self.assertNotIn('id="mix"', read_text(os.path.join(proj, "hf", "index.html")))
             self._run_py("render.py", proj, "--draft", "--share")
             self.assertTrue(os.path.isfile(mix_wav))
             self.assertTrue(os.path.isfile(os.path.join(proj, "renders", "world-demo-v1.mp4")))
@@ -1093,6 +1123,8 @@ Sound effects: on
             self.assertNotIn('graphics/s02.html', index_html)
             self.assertTrue(os.path.isfile(os.path.join(proj, "hf", "assets", "stage.js")))
             self.assertTrue(os.path.isfile(os.path.join(proj, "hf", "assets", "explainer-data.js")))
+            self._run_py("render.py", proj, "--preview")
+            self.assertEqual(read_text(os.path.join(proj, "hf", "index.html")), index_html)
             self._run_py("qa.py", proj)
             report = read_text(os.path.join(proj, "work", "qa", "report.md"))
             self.assertIn("- [x] Loudness is -15 to -13 LUFS", report)
